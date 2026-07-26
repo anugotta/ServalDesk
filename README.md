@@ -49,6 +49,8 @@ Set ServalDesk as the default home app from the dashboard (**Set as Default Laun
 
 ### Phone desktop UX
 
+- **Native-app phone mode** — Linux apps auto-maximize and hide titlebars when maximized, so they feel like Android activities (docked/VNC restores classic desktop chrome)
+- **Touch-first chrome** — Larger dock/tasklist targets, thicker scrollbars, single-click Thunar, higher phone DPI
 - **Bottom dock** — Applications menu, Terminal, Files, Browser, VNC helpers
 - **Top tasklist + clock** — Window list and clock on the dark panel
 - **Wallpapers** — Bundled Unsplash backgrounds (see `CREDITS.txt` in assets)
