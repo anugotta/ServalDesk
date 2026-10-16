@@ -8,7 +8,7 @@
 Full Linux desktop on ARM64 Android — not a terminal app, not an emulator. Native kernel access, embedded X11, and an optional <strong>Android home launcher</strong> so boot and Home open the desktop directly.
 </p>
 
-**ServalDesk** (`com.servaldesk.app`) is built on top of [DroidDesk](https://github.com/orailnoor/DroidDesk). It focuses on phone-first UX: home routing, a touch-oriented XFCE layout, floating controls, and safer session start.
+**ServalDesk** (`com.servaldesk.app`) is built on top of [DroidDesk](https://github.com/orailnoor/DroidDesk). It focuses on phone-first UX: an Android-style navigation shell over XFCE, home routing, and safer session start.
 
 > [!IMPORTANT]
 > ServalDesk redistributes DroidDesk-derived code under GPL-3.0. It is not affiliated with or endorsed by Termux, Termux:X11, TUR, Canonical, Ubuntu, or Serval Inc. (ITSM / helpdesk).
@@ -49,12 +49,18 @@ Set ServalDesk as the default home app from the dashboard (**Set as Default Laun
 
 ### Phone desktop UX
 
-- **Bottom dock** — Applications menu, Terminal, Files, Browser, VNC helpers
-- **Top tasklist + clock** — Window list and clock on the dark panel
+Android-style shell on top of XFCE. Linux apps, files, and packages stay as they are.
+
+- **Navigation bar** — Back, Home, Recents, Keyboard (native Android chrome, not an X11 panel)
+- **Home screen** — Wallpaper with large Terminal, Files, Browser, and Apps icons
+- **Apps** — Open maximized, titlebar hidden, like an Android activity
+- **Back** — Closes dialogs, goes back in the browser and file manager, otherwise returns to the home grid
+- **Recents** — Switch or close open Linux windows
+- **Touchscreen input** — Tap where your finger is (long-press Home to switch back to trackpad)
+- **Status clock** — Thin top bar; the old desktop dock stays hidden until a monitor or VNC session
 - **Wallpapers** — Bundled Unsplash backgrounds (see `CREDITS.txt` in assets)
 - **Safe-area letterboxing** — Black borders so notches don’t clip the desktop
 - **Orientation** — Desktop resizes on rotate; windows rematch the viewport
-- **Trackpad / touch / soft keyboard** — Floating control bar (Trackpad is the default)
 
 ### VNC to Mac / Pi / laptop
 
@@ -119,7 +125,7 @@ If it runs on Ubuntu / Termux GUI packages, it can run here — for example Libr
 2. Sideload and open **ServalDesk**.
 3. Finish the setup wizard.
 4. Optionally: **Set as Default Launcher** on the dashboard.
-5. Use the floating bar: **Keyboard** · input mode · **Dashboard** · **Android**.
+5. Use the bottom bar: **Back** · **Home** · **Recents** · **Keyboard**. Long-press **Home** for the dashboard, Android home, or trackpad input.
 
 ### Classic Termux path
 

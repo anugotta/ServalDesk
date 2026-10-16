@@ -14,6 +14,10 @@ import java.io.File
  * Touch-friendlier XFCE defaults with a unique ServalDesk visual theme
  * (midnight + gold + violet), plus a docked/external-monitor layout.
  *
+ * Phone mode is an Android-style skin over XFCE: status-bar clock, home-screen
+ * app grid, titleless maximized apps, and a native back/home/recents bar.
+ * Docked/VNC restores classic desktop chrome.
+ *
  * Profile installs are atomic: the marker is written only after all files succeed,
  * so a failed upgrade cannot leave a half-broken session (black desktop on restart).
  *
@@ -21,7 +25,7 @@ import java.io.File
  */
 object XfceMobileProfile {
     private const val TAG = "XfceMobileProfile"
-    private const val PROFILE_MARKER = ".droiddesk-xfce-mobile-v27"
+    private const val PROFILE_MARKER = ".droiddesk-xfce-mobile-v30"
     private const val WALLPAPER_ASSET = "droiddesk/ubuntu-touch-wallpaper.jpg"
     private const val WALLPAPER_DIR_ASSET = "droiddesk/wallpapers"
     private const val SERVAL_WALLPAPER = "serval-dusk.jpg"
@@ -51,6 +55,7 @@ object XfceMobileProfile {
             )
             File(xfconfDir, "xsettings.xml").writeText(xsettingsConfig())
             File(xfconfDir, "xfwm4.xml").writeText(xfwm4Config())
+            File(xfconfDir, "thunar.xml").writeText(thunarConfig())
 
             installServalDeskTheme(homeDir)
             installDarkXfwmTheme(homeDir)
@@ -123,7 +128,7 @@ object XfceMobileProfile {
                     file.name != PROFILE_MARKER
             }?.forEach { it.delete() }
             marker.writeText("1\n")
-            Log.i(TAG, "Installed XFCE mobile profile v27 (ServalDesk theme) in ${homeDir.absolutePath}")
+            Log.i(TAG, "Installed XFCE mobile profile v30 (Android shell skin) in ${homeDir.absolutePath}")
             true
         } catch (error: Exception) {
             Log.e(TAG, "Failed to install XFCE mobile profile — leaving previous config intact", error)
@@ -254,6 +259,10 @@ object XfceMobileProfile {
             "\"$shell\" \"${File(localBin, name).absolutePath}\""
 
         installScript("droiddesk-fit-windows", fitWindowsScript())
+        installScript("droiddesk-app-mode", appModeWatcherScript())
+        installScript("droiddesk-android-back", androidBackScript())
+        installScript("droiddesk-app-drawer", appDrawerScript())
+        installHomeShortcuts(homeDir, shell)
         installScript("droiddesk-apply-layout", applyLayoutScript("phone"))
         // Layout script body is mode-agnostic via LAYOUT arg — keep a thin wrapper pair.
         installScript(
@@ -270,6 +279,7 @@ object XfceMobileProfile {
         installScript("droiddesk-show-ip", showIpScript())
         installScript("droiddesk-theme-toggle", ServalDeskAppearance.switchScript())
         installScript("droiddesk-install-icons", ServalDeskAppearance.installIconsScript())
+        installAppModeAutostart(homeDir, shell)
         // Kick off Papirus install once in the background (best-effort, needs network).
         try {
             val marker = File(homeDir, ".config/servaldesk/papirus-installed")
@@ -339,6 +349,13 @@ object XfceMobileProfile {
             exec = helperExec("droiddesk-fit-windows"),
             icon = "zoom-fit-best-symbolic",
         )
+        writeMenuDesktop(
+            File(apps, "droiddesk-app-mode.desktop"),
+            name = "Phone App Mode",
+            comment = "Keep Linux apps maximized like Android activities",
+            exec = helperExec("droiddesk-app-mode"),
+            icon = "phone-symbolic",
+        )
 
         // Keep a single dock launcher with a VNC submenu (avoids icon overcrowding).
         val panelDir = File(homeDir, ".config/xfce4/panel")
@@ -397,6 +414,267 @@ object XfceMobileProfile {
     /** @deprecated Use [ensureHelpers]. Kept for call-site compatibility. */
     fun ensureFitWindowsHelper(homeDir: File, binDir: File? = null) =
         ensureHelpers(homeDir, binDir)
+
+    /**
+     * Background watcher: keep normal app windows maximized on the phone so
+     * Linux apps feel like Android activities (full workarea, no floating chrome).
+     * Skips dialogs/menus and pauses when display mode is docked/VNC.
+     */
+    fun appModeWatcherScript(): String = """
+        #!/bin/sh
+        export DISPLAY="${'$'}{DISPLAY:-:0}"
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+        mkdir -p "${'$'}HOME/.cache"
+        PIDFILE="${'$'}HOME/.cache/droiddesk-app-mode.pid"
+        MODEFILE="${'$'}HOME/.cache/droiddesk-display-mode"
+
+        # Single instance
+        if [ -f "${'$'}PIDFILE" ]; then
+          old=${'$'}(cat "${'$'}PIDFILE" 2>/dev/null)
+          if [ -n "${'$'}old" ] && [ "${'$'}old" != "$$" ] && kill -0 "${'$'}old" 2>/dev/null; then
+            exit 0
+          fi
+        fi
+        echo $$ > "${'$'}PIDFILE"
+        trap 'rm -f "${'$'}PIDFILE"' EXIT INT TERM
+
+        is_skip_class() {
+          case "${'$'}1" in
+            *xfce4-panel*|*Xfce4-panel*|*xfdesktop*|*Xfdesktop*|*wrapper-2.0*|*Wrapper*|*polybar*|*plank*|*notify-osd*|*xfce4-notifyd*|*Zenity*|*zenity*|*Gcr-prompter*)
+              return 0 ;;
+          esac
+          return 1
+        }
+
+        is_skip_type() {
+          typ=${'$'}(xprop -id "${'$'}1" _NET_WM_WINDOW_TYPE 2>/dev/null)
+          case "${'$'}typ" in
+            *DIALOG*|*MENU*|*TOOLTIP*|*NOTIFICATION*|*COMBO*|*DND*|*UTILITY*|*SPLASH*|*DROPDOWN*|*POPUP*)
+              return 0 ;;
+          esac
+          # Transient dialogs (open/save, alerts)
+          if xprop -id "${'$'}1" WM_TRANSIENT_FOR 2>/dev/null | grep -q 'window id'; then
+            return 0
+          fi
+          return 1
+        }
+
+        STAY="${'$'}HOME/.cache/droiddesk-stay-hidden"
+        # wmctrl prints 0x0123 and xdotool's hex is 0x123. Compare one form.
+        canon_id() {
+          printf '0x%x' "${'$'}1" 2>/dev/null || printf '%s' "${'$'}1"
+        }
+        held_back() {
+          c=${'$'}(canon_id "${'$'}1")
+          [ -f "${'$'}STAY" ] && grep -qxF "${'$'}c" "${'$'}STAY"
+        }
+        maximize_id() {
+          id="${'$'}1"
+          [ -n "${'$'}id" ] || return 0
+          # Home/Back record the id before hiding it. Maximizing would unhide it.
+          held_back "${'$'}id" && return 0
+          state=${'$'}(xprop -id "${'$'}id" _NET_WM_STATE 2>/dev/null)
+          case "${'$'}state" in
+            *_NET_WM_STATE_HIDDEN*) return 0 ;;
+            *_NET_WM_STATE_MAXIMIZED_HORZ*|*_NET_WM_STATE_MAXIMIZED_VERT*|*_NET_WM_STATE_FULLSCREEN*)
+              return 0 ;;
+          esac
+          held_back "${'$'}id" && return 0
+          wmctrl -i -r "${'$'}id" -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true
+        }
+
+        while true; do
+          mode=${'$'}(tr -d '[:space:]' < "${'$'}MODEFILE" 2>/dev/null || echo phone)
+          case "${'$'}mode" in
+            vnc|docked|1920*)
+              sleep 1.5
+              continue
+              ;;
+          esac
+          if ! command -v wmctrl >/dev/null 2>&1; then
+            sleep 2
+            continue
+          fi
+          # Drop stay-hidden ids whose windows are gone (X can reuse ids).
+          if [ -f "${'$'}STAY" ]; then
+            live=${'$'}(wmctrl -lx 2>/dev/null | awk '{print ${'$'}1}' | while read -r raw; do canon_id "${'$'}raw"; echo; done)
+            : > "${'$'}STAY.new"
+            while read -r kept; do
+              [ -n "${'$'}kept" ] || continue
+              printf '%s\n' "${'$'}live" | grep -qxF "${'$'}kept" && echo "${'$'}kept" >> "${'$'}STAY.new"
+            done < "${'$'}STAY"
+            mv "${'$'}STAY.new" "${'$'}STAY"
+          fi
+          wmctrl -lx 2>/dev/null | while read -r id _ class _; do
+            [ -n "${'$'}id" ] || continue
+            is_skip_class "${'$'}class" && continue
+            is_skip_type "${'$'}id" && continue
+            maximize_id "${'$'}id"
+          done
+          sleep 0.55
+        done
+    """.trimIndent() + "\n"
+
+    private fun installAppModeAutostart(homeDir: File, shell: String) {
+        val autostartDir = File(homeDir, ".config/autostart").apply { mkdirs() }
+        val script = File(homeDir, ".local/bin/droiddesk-app-mode")
+        File(autostartDir, "droiddesk-app-mode.desktop").writeText(
+            """
+            [Desktop Entry]
+            Type=Application
+            Version=1.0
+            Name=ServalDesk Phone App Mode
+            Comment=Auto-maximize Linux apps like Android activities
+            Exec="$shell" "${script.absolutePath}"
+            Icon=phone-symbolic
+            Terminal=false
+            StartupNotify=false
+            X-GNOME-Autostart-enabled=true
+            """.trimIndent() + "\n",
+        )
+    }
+
+    /**
+     * Android Back inside the Linux session.
+     * Dialogs close, browsers and the file manager go back, other apps hide
+     * onto the home grid (same idea as finishing an activity).
+     */
+    fun androidBackScript(): String = """
+        export DISPLAY="${'$'}{DISPLAY:-:0}"
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+        if ! command -v xdotool >/dev/null 2>&1 || ! command -v wmctrl >/dev/null 2>&1; then
+          exit 0
+        fi
+        id=${'$'}(xdotool getactivewindow 2>/dev/null || true)
+        [ -n "${'$'}id" ] || exit 0
+        hex=${'$'}(printf '0x%x' "${'$'}id" 2>/dev/null || true)
+        [ -n "${'$'}hex" ] || exit 0
+        cls=${'$'}(xprop -id "${'$'}id" WM_CLASS 2>/dev/null || true)
+        typ=${'$'}(xprop -id "${'$'}id" _NET_WM_WINDOW_TYPE 2>/dev/null || true)
+        case "${'$'}typ" in
+          *DIALOG*|*MENU*|*UTILITY*|*SPLASH*)
+            wmctrl -ic "${'$'}hex" >/dev/null 2>&1 || true
+            exit 0
+            ;;
+        esac
+        if xprop -id "${'$'}id" WM_TRANSIENT_FOR 2>/dev/null | grep -q 'window id'; then
+          wmctrl -ic "${'$'}hex" >/dev/null 2>&1 || true
+          exit 0
+        fi
+        case "${'$'}cls" in
+          *Xfdesktop*|*xfdesktop*|*xfce4-panel*|*Xfce4-panel*)
+            exit 0
+            ;;
+          *Firefox*|*firefox*|*Chromium*|*chromium*|*Navigator*|*google-chrome*|*Brave*|*Thunar*|*thunar*)
+            xdotool key --window "${'$'}id" --clearmodifiers alt+Left >/dev/null 2>&1 || true
+            exit 0
+            ;;
+        esac
+        mkdir -p "${'$'}HOME/.cache"
+        echo "${'$'}hex" >> "${'$'}HOME/.cache/droiddesk-stay-hidden"
+        wmctrl -ir "${'$'}hex" -b add,hidden >/dev/null 2>&1 || true
+    """.trimIndent() + "\n"
+
+    /**
+     * Hide open apps so the wallpaper and home icons show.
+     * Does not use show-desktop mode — that also swallows the next app launch.
+     */
+    fun androidHomeScript(): String = """
+        export DISPLAY="${'$'}{DISPLAY:-:0}"
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+        command -v wmctrl >/dev/null 2>&1 || exit 0
+        wmctrl -k off >/dev/null 2>&1 || true
+        mkdir -p "${'$'}HOME/.cache"
+        wmctrl -lx 2>/dev/null | while read -r id _ class _; do
+          [ -n "${'$'}id" ] || continue
+          case "${'$'}class" in
+            *xfce4-panel*|*Xfce4-panel*|*xfdesktop*|*Xfdesktop*|*wrapper-2.0*|*Wrapper*)
+              continue
+              ;;
+          esac
+          printf '0x%x\n' "${'$'}id" >> "${'$'}HOME/.cache/droiddesk-stay-hidden"
+          wmctrl -ir "${'$'}id" -b add,hidden >/dev/null 2>&1 || true
+        done
+    """.trimIndent() + "\n"
+
+    /** Open a real on-screen app list. Panel popups anchor off-screen while the dock is hidden. */
+    fun appDrawerScript(): String = """
+        export DISPLAY="${'$'}{DISPLAY:-:0}"
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+        if command -v xfce4-appfinder >/dev/null 2>&1; then
+          exec xfce4-appfinder
+        fi
+        if command -v xfce4-popup-whiskermenu >/dev/null 2>&1; then
+          exec xfce4-popup-whiskermenu
+        fi
+        # Last resort: unhide the dock so its menu is on screen, then restore the previous hide mode.
+        if command -v xfce4-popup-applicationsmenu >/dev/null 2>&1; then
+          prev=${'$'}(xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior 2>/dev/null || echo 2)
+          case "${'$'}prev" in (*[!0-9]*) prev=2 ;; esac
+          xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s 0 >/dev/null 2>&1 || true
+          xfce4-popup-applicationsmenu || true
+          (sleep 6
+           xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s "${'$'}prev" >/dev/null 2>&1 || true) &
+          exit 0
+        fi
+        exit 1
+    """.trimIndent() + "\n"
+
+    private fun linuxDesktopDir(homeDir: File): File {
+        val fallback = File(homeDir, "Desktop").apply { mkdirs() }
+        val dirs = File(homeDir, ".config/user-dirs.dirs")
+        if (!dirs.isFile) {
+            dirs.parentFile?.mkdirs()
+            dirs.writeText("XDG_DESKTOP_DIR=\"\$HOME/Desktop\"\n")
+            return fallback
+        }
+        val raw = dirs.readLines()
+            .firstOrNull { it.trimStart().startsWith("XDG_DESKTOP_DIR=") }
+            ?.substringAfter("=", "")
+            ?.trim()
+            ?.trim('"')
+            .orEmpty()
+        if (raw.isEmpty()) return fallback
+        val expanded = raw
+            .replace("\$HOME", homeDir.absolutePath)
+            .replace("\${HOME}", homeDir.absolutePath)
+        if (expanded.contains("\$")) return fallback
+        return File(if (expanded.startsWith("/")) expanded else File(homeDir, expanded).path).apply { mkdirs() }
+    }
+
+    /** Large tappable shortcuts on the wallpaper — the phone home screen. */
+    private fun installHomeShortcuts(homeDir: File, shell: String) {
+        val desktop = linuxDesktopDir(homeDir)
+        val drawer = "\"$shell\" \"${File(homeDir, ".local/bin/droiddesk-app-drawer").absolutePath}\""
+        writeLauncher(
+            File(desktop, "serval-terminal.desktop"),
+            name = "Terminal",
+            comment = "Linux terminal",
+            exec = "xfce4-terminal",
+            icon = "utilities-terminal",
+        )
+        writeLauncher(
+            File(desktop, "serval-files.desktop"),
+            name = "Files",
+            comment = "Browse files",
+            exec = "thunar %u",
+            icon = "system-file-manager",
+        )
+        writeLauncher(
+            File(desktop, "serval-browser.desktop"),
+            name = "Browser",
+            comment = "Web browser",
+            exec = "exo-open --launch WebBrowser %u",
+            icon = "web-browser",
+        )
+        writeLauncher(
+            File(desktop, "serval-apps.desktop"),
+            name = "Apps",
+            comment = "All Linux applications",
+            exec = drawer,
+            icon = "start-here",
+        )
+    }
 
     /**
      * Fit app windows to the live X root (and optionally wait until the root
@@ -468,6 +746,16 @@ object XfceMobileProfile {
         fit_one() {
           id="${'$'}1"
           [ -n "${'$'}id" ] || return 0
+          if [ -f "${'$'}HOME/.cache/droiddesk-stay-hidden" ]; then
+            canon=${'$'}(printf '0x%x' "${'$'}id" 2>/dev/null || echo "${'$'}id")
+            if grep -qxF "${'$'}canon" "${'$'}HOME/.cache/droiddesk-stay-hidden"; then
+              return 0
+            fi
+          fi
+          state=${'$'}(xprop -id "${'$'}id" _NET_WM_STATE 2>/dev/null || true)
+          case "${'$'}state" in
+            *_NET_WM_STATE_HIDDEN*) return 0 ;;
+          esac
           wmctrl -i -r "${'$'}id" -b remove,fullscreen,maximized_vert,maximized_horz >/dev/null 2>&1 || true
           wmctrl -i -r "${'$'}id" -e "0,${'$'}wx,${'$'}wy,${'$'}ww,${'$'}wh" >/dev/null 2>&1 || true
           wmctrl -i -r "${'$'}id" -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true
@@ -561,6 +849,9 @@ object XfceMobileProfile {
                 xfconf-query -c xsettings -p /Net/IconThemeName -s "${'$'}ICON" 2>/dev/null || true
             }
             # Keep maximized windows clear of panels (struts are flaky on X11-on-Android).
+            # Thunar: single-click open (phone) feels like tapping Android icons.
+            xfconf-query -c thunar -p /misc-single-click -n -t bool -s true 2>/dev/null || \
+              xfconf-query -c thunar -p /misc-single-click -s true 2>/dev/null || true
             if [ "${'$'}LAYOUT" = "docked" ]; then
               # Desktop density for external / VNC 1080p.
               xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 96 2>/dev/null || \
@@ -579,21 +870,51 @@ object XfceMobileProfile {
               xfconf-query -c xfwm4 -p /general/box_resize -s false 2>/dev/null || true
               xfconf-query -c xfwm4 -p /general/margin_top -s 34 2>/dev/null || true
               xfconf-query -c xfwm4 -p /general/margin_bottom -s 50 2>/dev/null || true
+              xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s 0 2>/dev/null || true
+              # Classic desktop titlebars on external / VNC.
+              xfconf-query -c xfwm4 -p /general/titleless_maximize -n -t bool -s false 2>/dev/null || \
+                xfconf-query -c xfwm4 -p /general/titleless_maximize -s false 2>/dev/null || true
+              # Stop phone app-mode watcher (floating windows OK on a monitor).
+              if [ -f "${'$'}HOME/.cache/droiddesk-app-mode.pid" ]; then
+                kill "${'$'}(cat "${'$'}HOME/.cache/droiddesk-app-mode.pid" 2>/dev/null)" >/dev/null 2>&1 || true
+                rm -f "${'$'}HOME/.cache/droiddesk-app-mode.pid"
+              fi
             else
-              # Phone: larger touch targets + higher DPI.
-              xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 120 2>/dev/null || \
-                xfconf-query -c xsettings -p /Xft/DPI -s 120 2>/dev/null || true
-              xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s 32 2>/dev/null || \
-                xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s 32 2>/dev/null || true
+              # Phone: larger touch targets + higher DPI + Android-like app windows.
+              xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 132 2>/dev/null || \
+                xfconf-query -c xsettings -p /Xft/DPI -s 132 2>/dev/null || true
+              xfconf-query -c xsettings -p /Gtk/CursorThemeSize -n -t int -s 36 2>/dev/null || \
+                xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s 36 2>/dev/null || true
+              xfconf-query -c xsettings -p /Gtk/FontName -n -t string -s "DejaVu Sans 12" 2>/dev/null || \
+                xfconf-query -c xsettings -p /Gtk/FontName -s "DejaVu Sans 12" 2>/dev/null || true
               xfconf-query -c xfce4-panel -p /panels/panel-1/size -s 36 2>/dev/null || true
-              xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -s 24 2>/dev/null || true
+              xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -s 16 2>/dev/null || true
               xfconf-query -c xfce4-panel -p /panels/panel-1/length -s 100 2>/dev/null || true
-              xfconf-query -c xfce4-panel -p /panels/panel-2/size -s 56 2>/dev/null || true
-              xfconf-query -c xfce4-panel -p /panels/panel-2/icon-size -s 40 2>/dev/null || true
-              xfconf-query -c xfce4-panel -p /panels/panel-2/length -s 100 2>/dev/null || true
-              xfconf-query -c xfwm4 -p /general/title_font -s "DejaVu Sans Bold 11" 2>/dev/null || true
+              xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s 2 2>/dev/null || true
+              xfconf-query -c xfce4-desktop -p /desktop-icons/single-click -n -t bool -s true 2>/dev/null || \
+                xfconf-query -c xfce4-desktop -p /desktop-icons/single-click -s true 2>/dev/null || true
+              xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t uint -s 72 2>/dev/null || \
+                xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -s 72 2>/dev/null || true
+              xfconf-query -c xfwm4 -p /general/title_font -s "DejaVu Sans Bold 12" 2>/dev/null || true
               xfconf-query -c xfwm4 -p /general/margin_top -s 40 2>/dev/null || true
-              xfconf-query -c xfwm4 -p /general/margin_bottom -s 64 2>/dev/null || true
+              xfconf-query -c xfwm4 -p /general/margin_bottom -s 8 2>/dev/null || true
+              # Hide WM titlebar when maximized — apps read as full-screen Android activities.
+              xfconf-query -c xfwm4 -p /general/titleless_maximize -n -t bool -s true 2>/dev/null || \
+                xfconf-query -c xfwm4 -p /general/titleless_maximize -s true 2>/dev/null || true
+              # Keep a maximizer daemon running so newly opened apps fill the screen.
+              APP_MODE="${'$'}HOME/.local/bin/droiddesk-app-mode"
+              if [ -x "${'$'}APP_MODE" ]; then
+                if [ -f "${'$'}HOME/.cache/droiddesk-app-mode.pid" ] && \
+                   kill -0 "${'$'}(cat "${'$'}HOME/.cache/droiddesk-app-mode.pid" 2>/dev/null)" 2>/dev/null; then
+                  :
+                else
+                  "${'$'}APP_MODE" >/dev/null 2>&1 &
+                fi
+              fi
+              # Immediate pass so already-open windows match phone chrome.
+              if [ -x "${'$'}HOME/.local/bin/droiddesk-fit-windows" ]; then
+                "${'$'}HOME/.local/bin/droiddesk-fit-windows" >/dev/null 2>&1 || true
+              fi
             fi
             # Panel colors from appearance
             if [ "${'$'}APPEAR" = "light" ]; then
@@ -819,9 +1140,9 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
             [Settings]
             gtk-theme-name=Adwaita-dark
             gtk-icon-theme-name=Adwaita
-            gtk-font-name=DejaVu Sans 11
-            gtk-cursor-theme-size=32
-            gtk-xft-dpi=120000
+            gtk-font-name=DejaVu Sans 12
+            gtk-cursor-theme-size=36
+            gtk-xft-dpi=132000
             gtk-enable-animations=true
             gtk-application-prefer-dark-theme=true
             """.trimIndent() + "\n",
@@ -1305,7 +1626,7 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
               <property name="position-locked" type="bool" value="true"/>
               <property name="autohide-behavior" type="uint" value="0"/>
               <property name="size" type="uint" value="36"/>
-              <property name="icon-size" type="uint" value="24"/>
+              <property name="icon-size" type="uint" value="16"/>
               <property name="background-style" type="uint" value="1"/>
               <property name="background-rgba" type="array">
                 <value type="double" value="0.055000"/>
@@ -1314,7 +1635,6 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
                 <value type="double" value="0.920000"/>
               </property>
               <property name="plugin-ids" type="array">
-                <value type="int" value="2"/>
                 <value type="int" value="1"/>
                 <value type="int" value="3"/>
               </property>
@@ -1325,9 +1645,9 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
               <property name="length" type="uint" value="100"/>
               <property name="length-adjust" type="bool" value="false"/>
               <property name="position-locked" type="bool" value="true"/>
-              <property name="autohide-behavior" type="uint" value="0"/>
-              <property name="size" type="uint" value="56"/>
-              <property name="icon-size" type="uint" value="40"/>
+              <property name="autohide-behavior" type="uint" value="2"/>
+              <property name="size" type="uint" value="48"/>
+              <property name="icon-size" type="uint" value="32"/>
               <property name="background-style" type="uint" value="1"/>
               <property name="background-rgba" type="array">
                 <value type="double" value="0.055000"/>
@@ -1351,19 +1671,12 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
               <property name="expand" type="bool" value="true"/>
               <property name="style" type="uint" value="0"/>
             </property>
-            <property name="plugin-2" type="string" value="tasklist">
-              <property name="show-labels" type="bool" value="false"/>
-              <property name="show-handle" type="bool" value="false"/>
-              <property name="grouping" type="uint" value="0"/>
-              <property name="flat-buttons" type="bool" value="true"/>
-              <property name="show-tooltips" type="bool" value="true"/>
-            </property>
             <property name="plugin-3" type="string" value="clock">
               <property name="mode" type="uint" value="2"/>
               <property name="digital-layout" type="uint" value="3"/>
-              <property name="digital-time-format" type="string" value="%R"/>
+              <property name="digital-time-format" type="string" value="%H:%M"/>
               <property name="digital-date-format" type="string" value="%a %d %b"/>
-              <property name="digital-time-font" type="string" value="DejaVu Sans Bold 12"/>
+              <property name="digital-time-font" type="string" value="DejaVu Sans Bold 11"/>
               <property name="digital-date-font" type="string" value="DejaVu Sans 9"/>
             </property>
             <property name="plugin-20" type="string" value="applicationsmenu">
@@ -1409,16 +1722,17 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
         <channel name="xfce4-desktop" version="1.0">
           <property name="last-settings-migration-version" type="uint" value="1"/>
           <property name="desktop-icons" type="empty">
-            <property name="icon-size" type="uint" value="48"/>
-            <property name="font-size" type="double" value="10.000000"/>
+            <property name="icon-size" type="uint" value="72"/>
+            <property name="font-size" type="double" value="11.000000"/>
             <property name="use-custom-font-size" type="bool" value="true"/>
+            <property name="single-click" type="bool" value="true"/>
             <property name="show-tooltips" type="bool" value="false"/>
             <property name="label-text-shadow" type="bool" value="true"/>
             <property name="file-icons" type="empty">
-              <property name="show-home" type="bool" value="true"/>
+              <property name="show-home" type="bool" value="false"/>
               <property name="show-filesystem" type="bool" value="false"/>
-              <property name="show-removable" type="bool" value="true"/>
-              <property name="show-trash" type="bool" value="true"/>
+              <property name="show-removable" type="bool" value="false"/>
+              <property name="show-trash" type="bool" value="false"/>
             </property>
           </property>
           <property name="backdrop" type="empty">
@@ -1446,16 +1760,16 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
             <property name="EnableInputFeedbackSounds" type="bool" value="false"/>
           </property>
           <property name="Xft" type="empty">
-            <property name="DPI" type="int" value="120"/>
+            <property name="DPI" type="int" value="132"/>
             <property name="Antialias" type="int" value="1"/>
             <property name="Hinting" type="int" value="1"/>
             <property name="HintStyle" type="string" value="hintslight"/>
             <property name="RGBA" type="string" value="rgb"/>
           </property>
           <property name="Gtk" type="empty">
-            <property name="FontName" type="string" value="DejaVu Sans 11"/>
-            <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 11"/>
-            <property name="CursorThemeSize" type="int" value="32"/>
+            <property name="FontName" type="string" value="DejaVu Sans 12"/>
+            <property name="MonospaceFontName" type="string" value="DejaVu Sans Mono 12"/>
+            <property name="CursorThemeSize" type="int" value="36"/>
             <property name="DecorationLayout" type="string" value="menu:minimize,maximize,close"/>
           </property>
         </channel>
@@ -1467,7 +1781,7 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
         <channel name="xfwm4" version="1.0">
           <property name="general" type="empty">
             <property name="theme" type="string" value="ServalDesk-wm"/>
-            <property name="title_font" type="string" value="DejaVu Sans Bold 11"/>
+            <property name="title_font" type="string" value="DejaVu Sans Bold 12"/>
             <property name="title_alignment" type="string" value="center"/>
             <property name="button_layout" type="string" value="O|HMC"/>
             <property name="easy_click" type="string" value="Alt"/>
@@ -1481,21 +1795,39 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
             <property name="raise_with_any_button" type="bool" value="true"/>
             <property name="click_to_focus" type="bool" value="true"/>
             <property name="focus_delay" type="int" value="0"/>
-            <property name="double_click_distance" type="int" value="10"/>
-            <property name="double_click_time" type="int" value="400"/>
+            <property name="double_click_distance" type="int" value="14"/>
+            <property name="double_click_time" type="int" value="450"/>
             <property name="tile_on_move" type="bool" value="true"/>
             <property name="use_compositing" type="bool" value="true"/>
             <property name="show_frame_shadow" type="bool" value="true"/>
             <property name="show_popup_shadow" type="bool" value="true"/>
+            <property name="titleless_maximize" type="bool" value="true"/>
             <property name="frame_opacity" type="int" value="100"/>
             <property name="inactive_opacity" type="int" value="92"/>
             <property name="move_opacity" type="int" value="88"/>
             <property name="resize_opacity" type="int" value="88"/>
             <property name="margin_top" type="int" value="40"/>
-            <property name="margin_bottom" type="int" value="64"/>
+            <property name="margin_bottom" type="int" value="8"/>
             <property name="margin_left" type="int" value="0"/>
             <property name="margin_right" type="int" value="0"/>
           </property>
+        </channel>
+    """.trimIndent() + "\n"
+
+    private fun thunarConfig(): String = """
+        <?xml version="1.1" encoding="UTF-8"?>
+
+        <channel name="thunar" version="1.0">
+          <property name="last-view" type="string" value="ThunarIconView"/>
+          <property name="last-icon-view-zoom-level" type="string" value="THUNAR_ZOOM_LEVEL_150_PERCENT"/>
+          <property name="last-show-hidden" type="bool" value="false"/>
+          <property name="misc-single-click" type="bool" value="true"/>
+          <property name="misc-middle-click-in-tab" type="bool" value="true"/>
+          <property name="misc-text-beside-icons" type="bool" value="false"/>
+          <property name="misc-change-window-icon" type="bool" value="true"/>
+          <property name="misc-full-path-in-title" type="bool" value="false"/>
+          <property name="shortcuts-icon-size" type="string" value="THUNAR_ICON_SIZE_32"/>
+          <property name="tree-icon-size" type="string" value="THUNAR_ICON_SIZE_24"/>
         </channel>
     """.trimIndent() + "\n"
 

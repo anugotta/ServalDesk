@@ -14,7 +14,7 @@ class X11InputController(private val lorieView: LorieView) {
         InputEventSender(lorieView),
     )
 
-    var mode: Int = TouchInputHandler.InputMode.TRACKPAD
+    var mode: Int = TouchInputHandler.InputMode.SIMULATED_TOUCH
         private set
 
     init {
@@ -32,6 +32,17 @@ class X11InputController(private val lorieView: LorieView) {
             TouchInputHandler.InputMode.TOUCH -> TouchInputHandler.InputMode.TRACKPAD
             TouchInputHandler.InputMode.TRACKPAD -> TouchInputHandler.InputMode.SIMULATED_TOUCH
             else -> TouchInputHandler.InputMode.TOUCH
+        }
+        setMode(next)
+        return next
+    }
+
+    /** Phone toggle stays on modes that actually click Linux widgets. */
+    fun togglePhoneInput(): Int {
+        val next = if (mode == TouchInputHandler.InputMode.TRACKPAD) {
+            TouchInputHandler.InputMode.SIMULATED_TOUCH
+        } else {
+            TouchInputHandler.InputMode.TRACKPAD
         }
         setMode(next)
         return next
@@ -88,7 +99,6 @@ class X11InputController(private val lorieView: LorieView) {
                 displayStretch.put(true)
                 scaleTouchpad.put(true)
                 adjustResolution.put(true)
-                touchMode.put(TouchInputHandler.InputMode.TRACKPAD.toString())
             }
         }
 

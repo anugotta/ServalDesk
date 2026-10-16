@@ -152,9 +152,9 @@ object ServalDeskAppearance {
             [Settings]
             gtk-theme-name=${if (preferDark) "Adwaita-dark" else "Adwaita"}
             gtk-icon-theme-name=$iconTheme
-            gtk-font-name=DejaVu Sans 11
-            gtk-cursor-theme-size=32
-            gtk-xft-dpi=120000
+            gtk-font-name=DejaVu Sans 12
+            gtk-cursor-theme-size=36
+            gtk-xft-dpi=132000
             gtk-enable-animations=true
             gtk-application-prefer-dark-theme=$preferDark
             """.trimIndent() + "\n",
@@ -252,9 +252,9 @@ object ServalDeskAppearance {
 [Settings]
 gtk-theme-name=${'$'}THEME
 gtk-icon-theme-name=${'$'}ICONS
-gtk-font-name=DejaVu Sans 11
-gtk-cursor-theme-size=32
-gtk-xft-dpi=120000
+gtk-font-name=DejaVu Sans 12
+gtk-cursor-theme-size=36
+gtk-xft-dpi=132000
 gtk-enable-animations=true
 gtk-application-prefer-dark-theme=${'$'}PREFER
 EOF
@@ -626,13 +626,13 @@ Reopen open windows to refresh fully." 2>/dev/null || true
             }
 
             entry, .entry, spinbutton, spinbutton entry {
-              min-height: 32px;
-              border-radius: 8px;
+              min-height: 40px;
+              border-radius: 10px;
               background-image: none;
               background-color: @serval_raised;
               color: @serval_text;
               border: 1px solid @serval_border;
-              padding: 4px 10px;
+              padding: 6px 12px;
               box-shadow: none;
               caret-color: @serval_text;
             }
@@ -651,9 +651,10 @@ Reopen open windows to refresh fully." 2>/dev/null || true
             combobox button,
             dropdown,
             .combo {
-              border-radius: 8px;
-              min-height: 32px;
-              padding: 5px 12px;
+              border-radius: 10px;
+              min-height: 40px;
+              min-width: 40px;
+              padding: 8px 14px;
               background-image: none;
               background-color: @serval_raised;
               color: @serval_text;
@@ -794,12 +795,26 @@ Reopen open windows to refresh fully." 2>/dev/null || true
               color: @serval_text;
             }
 
-            scrollbar slider {
-              min-width: 10px;
-              min-height: 10px;
-              border-radius: 8px;
-              background-color: alpha(@serval_violet, 0.45);
+            scrollbar {
+              background-color: transparent;
               border: none;
+            }
+            scrollbar.vertical slider,
+            scrollbar.horizontal slider,
+            scrollbar slider {
+              min-width: 16px;
+              min-height: 16px;
+              border-radius: 10px;
+              background-color: alpha(@serval_violet, 0.55);
+              border: none;
+            }
+            scrollbar.vertical,
+            scrollbar.vertical trough {
+              min-width: 16px;
+            }
+            scrollbar.horizontal,
+            scrollbar.horizontal trough {
+              min-height: 16px;
             }
 
             separator,
@@ -898,11 +913,11 @@ Reopen open windows to refresh fully." 2>/dev/null || true
             }
             .xfce4-panel .tasklist button,
             .xfce4-panel .tasklist .button {
-              padding: 4px;
+              padding: 5px;
               margin: 0 2px;
-              min-width: 32px;
-              min-height: 32px;
-              border-radius: 10px;
+              min-width: 36px;
+              min-height: 36px;
+              border-radius: 12px;
             }
             .xfce4-panel .tasklist button image,
             .xfce4-panel .tasklist .button image {
@@ -951,8 +966,9 @@ Reopen open windows to refresh fully." 2>/dev/null || true
             .xfce4-panel menu menuitem,
             popover label {
               color: @serval_text;
-              padding: 9px 14px;
-              border-radius: 8px;
+              min-height: 40px;
+              padding: 10px 16px;
+              border-radius: 10px;
             }
             menu menuitem label,
             .xfce4-panel menu menuitem label,
