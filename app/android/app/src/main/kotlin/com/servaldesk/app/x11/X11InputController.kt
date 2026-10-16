@@ -14,7 +14,7 @@ class X11InputController(private val lorieView: LorieView) {
         InputEventSender(lorieView),
     )
 
-    var mode: Int = TouchInputHandler.InputMode.TRACKPAD
+    var mode: Int = TouchInputHandler.InputMode.SIMULATED_TOUCH
         private set
 
     init {
@@ -88,7 +88,8 @@ class X11InputController(private val lorieView: LorieView) {
                 displayStretch.put(true)
                 scaleTouchpad.put(true)
                 adjustResolution.put(true)
-                touchMode.put(TouchInputHandler.InputMode.TRACKPAD.toString())
+                // Finger lands on the widget under it (Android-like), not a trackpad cursor.
+                touchMode.put(TouchInputHandler.InputMode.SIMULATED_TOUCH.toString())
             }
         }
 

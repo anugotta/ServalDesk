@@ -10,8 +10,6 @@ import android.os.Build
 import android.os.Bundle
 import android.graphics.Color
 import android.graphics.Rect
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.provider.Settings
 import android.view.Window
 import android.view.WindowInsets
@@ -20,16 +18,13 @@ import android.view.WindowManager
 import android.view.SurfaceHolder
 import android.view.ViewGroup
 import android.view.View
-import android.view.MotionEvent
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
 import android.util.Log
 import android.widget.Toast
-import android.widget.Button
 import android.view.Gravity
-import android.content.res.ColorStateList
+import android.widget.PopupMenu
 import android.os.FileObserver
 import android.os.Handler
 import android.os.Looper
@@ -58,9 +53,7 @@ class DesktopActivity : Activity() {
     private var statusText: TextView? = null
     private var x11ServiceClient: X11ServiceClient? = null
     private var inputController: X11InputController? = null
-    private var inputModeButton: TextView? = null
-    private var controlOverlay: LinearLayout? = null
-    private var collapsedControl: TextView? = null
+    private var shellOverlay: AndroidShellOverlay? = null
     private var surfaceCallback: SurfaceHolder.Callback? = null
     private var x11RetryUsed = false
     private var lastSurfaceW = 0
@@ -393,7 +386,12 @@ class DesktopActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        // Home-launcher surface: do not finish into a blank task.
+        // Android Back stays inside Linux: dialogs close, browsers go back,
+        // otherwise the app hides onto the home grid. Do not finish the activity.
+        if (shellOverlay != null) {
+            performAndroidBack()
+            return
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -450,7 +448,13 @@ class DesktopActivity : Activity() {
         val left = maxOf(minInset, cutout.left)
         val top = maxOf(minInset, cutout.top)
         val right = maxOf(minInset, cutout.right)
-        val bottom = maxOf(minInset, cutout.bottom)
+        // Native nav bar sits under the X11 surface so Linux apps don't draw through it.
+        val navStrip = if (lastDisplayMode == X11InputController.DISPLAY_MODE_VNC) {
+            0
+        } else {
+            shellOverlay?.stripHeightPx ?: (56 * density).toInt()
+        }
+        val bottom = maxOf(minInset, cutout.bottom, navStrip)
 
         val lp = desktopSurface.layoutParams as FrameLayout.LayoutParams
         lp.setMargins(left, top, right, bottom)
@@ -563,6 +567,7 @@ class DesktopActivity : Activity() {
         }, "RefreshDesktopHelpers").start()
         startDisplayModeWatch()
         addDesktopControls()
+        applySafeAreaInsets()
         lorieView?.requestFocus()
         startDesktopSessionIfRequested()
     }
@@ -634,6 +639,7 @@ class DesktopActivity : Activity() {
                 applyXfceLayout("phone")
             }
         }
+        applySafeAreaInsets()
         refreshX11Viewport("display-mode-$normalized")
         desktopSurface.postDelayed({ resizeLinuxWindowsToFit() }, 500)
         desktopSurface.postDelayed({ resizeLinuxWindowsToFit() }, 1200)
@@ -641,136 +647,102 @@ class DesktopActivity : Activity() {
     }
 
     private fun addDesktopControls() {
-        if (controlOverlay != null) return
-        val density = resources.displayMetrics.density
-        val cream = Color.parseColor("#ECE8E1")
-        val muted = Color.parseColor("#9AA3B5")
-        val pillFill = Color.argb(230, 18, 24, 36)
-        val pillStroke = Color.argb(120, 167, 139, 250)
+        if (shellOverlay != null) return
+        shellOverlay = AndroidShellOverlay(
+            activity = this,
+            host = placeholder,
+            callbacks = object : AndroidShellOverlay.Callbacks {
+                override fun onBack() = performAndroidBack()
+                override fun onHome() = performAndroidHome()
+                override fun onRecents() = showAndroidRecents()
+                override fun onKeyboard() = showKeyboard()
+                override fun onHomeLongPress(anchor: View) = showShellMenu(anchor)
+            },
+        ).also { it.attach() }
+    }
 
-        fun pillDrawable(radiusDp: Float = 22f) = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = radiusDp * density
-            setColor(pillFill)
-            setStroke((1.2f * density).toInt().coerceAtLeast(1), pillStroke)
+    private fun linuxEnvPrefix(): String = """
+        export DISPLAY=:0
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+    """.trimIndent()
+
+    private fun runLinux(script: String, onResult: ((String) -> Unit)? = null) {
+        if (!isSessionRunning()) {
+            onResult?.invoke("")
+            return
         }
+        Thread({
+            val result = try {
+                val body = "${linuxEnvPrefix()}\n$script"
+                if (sessionMode == "chroot") chrootRuntime.executeCommand(body)
+                else linuxRuntime.executeDetached(body)
+            } catch (error: Throwable) {
+                Log.w(TAG, "runLinux failed", error)
+                "Error: ${error.message}"
+            }
+            if (onResult != null) runOnUiThread { onResult(result) }
+        }, "LinuxShell").start()
+    }
 
-        fun controlButton(label: String, compact: Boolean = false) = TextView(this).apply {
-            text = label
-            textSize = if (compact) 15f else 12.5f
-            setTextColor(cream)
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = 0.02f
-            gravity = Gravity.CENTER
-            isClickable = true
-            isFocusable = true
-            background = null
-            val hPad = ((if (compact) 10 else 14) * density).toInt()
-            setPadding(hPad, 0, hPad, 0)
-            // Subtle press feedback
-            setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> v.alpha = 0.55f
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.alpha = 1f
+    /** In-app back: close dialogs, go back in browsers/files, otherwise leave the app on the home grid. */
+    private fun performAndroidBack() {
+        shellOverlay?.dismissRecents()
+        runLinux(XfceMobileProfile.androidBackScript())
+    }
+
+    /** Show the Linux home grid without leaving the session. */
+    private fun performAndroidHome() {
+        shellOverlay?.dismissRecents()
+        runLinux("wmctrl -k on >/dev/null 2>&1 || true")
+    }
+
+    private fun showAndroidRecents() {
+        runLinux("wmctrl -lx 2>/dev/null") { output ->
+            val windows = AndroidShellOverlay.parseWindows(output)
+            shellOverlay?.showRecents(
+                windows,
+                onOpen = { id -> focusLinuxWindow(id) },
+                onClose = { id -> closeLinuxWindow(id) },
+            )
+        }
+    }
+
+    private fun focusLinuxWindow(id: String) {
+        if (!id.matches(Regex("0x[0-9a-fA-F]+"))) return
+        runLinux("wmctrl -k off >/dev/null 2>&1 || true\nwmctrl -ia $id >/dev/null 2>&1 || true")
+    }
+
+    private fun closeLinuxWindow(id: String) {
+        if (!id.matches(Regex("0x[0-9a-fA-F]+"))) return
+        runLinux("wmctrl -ic $id >/dev/null 2>&1 || true") {
+            showAndroidRecents()
+        }
+    }
+
+    private fun showShellMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add(0, 1, 0, "Dashboard")
+            menu.add(0, 2, 1, "Android home")
+            menu.add(0, 3, 2, "Input: ${inputController?.modeLabel() ?: "Touchscreen"}")
+            menu.add(0, 4, 3, "Default home app")
+            setOnMenuItemClickListener { item ->
+                when (item.itemId) {
+                    1 -> openFlutterDashboard()
+                    2 -> openAndroidHome()
+                    3 -> {
+                        inputController?.nextMode()
+                        Toast.makeText(
+                            this@DesktopActivity,
+                            "Input: ${inputController?.modeLabel() ?: "Touchscreen"}",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                    4 -> openHomeSettings()
                 }
-                false
-            }
-        }
-
-        val dragHandle = controlButton("⠿", compact = true).apply {
-            contentDescription = "Drag desktop controls"
-            setTextColor(muted)
-        }
-        val keyboardButton = controlButton("Keyboard").apply {
-            setOnClickListener { showKeyboard() }
-        }
-        inputModeButton = controlButton(inputController?.modeLabel() ?: "Trackpad").apply {
-            setOnClickListener {
-                inputController?.nextMode()
-                text = inputController?.modeLabel() ?: "Trackpad"
-                Toast.makeText(this@DesktopActivity, "Input mode: $text", Toast.LENGTH_SHORT).show()
-            }
-        }
-        val dashboardButton = controlButton("Home").apply {
-            contentDescription = "ServalDesk dashboard"
-            setOnClickListener { openFlutterDashboard() }
-            setOnLongClickListener {
-                openHomeSettings()
                 true
             }
+            show()
         }
-        val androidButton = controlButton("Android").apply {
-            contentDescription = "Open Android home screen"
-            setOnClickListener { openAndroidHome() }
-            setOnLongClickListener {
-                openHomeSettings()
-                true
-            }
-        }
-        val hideButton = controlButton("−", compact = true).apply {
-            contentDescription = "Hide desktop controls"
-            setTextColor(muted)
-            setOnClickListener { setControlsCollapsed(true) }
-        }
-
-        fun divider() = View(this).apply {
-            setBackgroundColor(Color.argb(50, 236, 232, 225))
-            layoutParams = LinearLayout.LayoutParams((1 * density).toInt(), (18 * density).toInt()).apply {
-                leftMargin = (2 * density).toInt()
-                rightMargin = (2 * density).toInt()
-            }
-        }
-
-        val barHeight = (40 * density).toInt()
-        controlOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = pillDrawable()
-            elevation = 10 * density
-            setPadding((6 * density).toInt(), (4 * density).toInt(), (6 * density).toInt(), (4 * density).toInt())
-            addView(dragHandle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-            addView(divider())
-            addView(keyboardButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-            addView(inputModeButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-            addView(divider())
-            addView(dashboardButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-            addView(androidButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-            addView(divider())
-            addView(hideButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, barHeight))
-        }
-
-        collapsedControl = controlButton("☰", compact = true).apply {
-            contentDescription = "Show desktop controls"
-            background = pillDrawable(20f)
-            elevation = 10 * density
-            visibility = View.INVISIBLE
-            setPadding((14 * density).toInt(), 0, (14 * density).toInt(), 0)
-        }
-
-        val overlayParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END,
-        ).apply {
-            rightMargin = (10 * density).toInt()
-            topMargin = (52 * density).toInt()
-        }
-        val collapsedParams = FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            barHeight,
-            Gravity.TOP or Gravity.END,
-        ).apply {
-            rightMargin = overlayParams.rightMargin
-            topMargin = overlayParams.topMargin
-        }
-
-        placeholder.addView(controlOverlay, overlayParams)
-        placeholder.addView(collapsedControl, collapsedParams)
-        dragHandle.setOnTouchListener(dragListener(controlOverlay!!))
-        collapsedControl?.setOnTouchListener(dragListener(collapsedControl!!) {
-            setControlsCollapsed(false)
-        })
-        controlOverlay?.bringToFront()
     }
 
     private fun openFlutterDashboard() {
@@ -848,53 +820,6 @@ class DesktopActivity : Activity() {
                 Toast.makeText(this, "Open Settings → Apps → Default home", Toast.LENGTH_LONG).show()
             }
         }
-    }
-
-    private fun dragListener(target: View, onTap: (() -> Unit)? = null): View.OnTouchListener {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startX = 0f
-        var startY = 0f
-        var dragged = false
-        val threshold = resources.displayMetrics.density * 6
-
-        return View.OnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = event.rawX
-                    downRawY = event.rawY
-                    startX = target.x
-                    startY = target.y
-                    dragged = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (kotlin.math.abs(dx) > threshold || kotlin.math.abs(dy) > threshold) {
-                        dragged = true
-                    }
-                    target.x = (startX + dx).coerceIn(0f, (placeholder.width - target.width).coerceAtLeast(0).toFloat())
-                    target.y = (startY + dy).coerceIn(0f, (placeholder.height - target.height).coerceAtLeast(0).toFloat())
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    if (!dragged) onTap?.invoke()
-                    true
-                }
-                else -> false
-            }
-        }
-    }
-
-    private fun setControlsCollapsed(collapsed: Boolean) {
-        val from = if (collapsed) controlOverlay else collapsedControl
-        val to = if (collapsed) collapsedControl else controlOverlay
-        to?.x = from?.x ?: 0f
-        to?.y = from?.y ?: 0f
-        from?.visibility = View.INVISIBLE
-        to?.visibility = View.VISIBLE
-        to?.bringToFront()
     }
 
     private fun showKeyboard() {
