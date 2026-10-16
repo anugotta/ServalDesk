@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.window.OnBackInvokedDispatcher
 import android.graphics.Color
 import android.graphics.Rect
 import android.provider.Settings
@@ -84,6 +85,7 @@ class DesktopActivity : Activity() {
 
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        registerLinuxBackHandler()
 
         if (shouldStartSession) {
             startLinuxForegroundService()
@@ -384,14 +386,24 @@ class DesktopActivity : Activity() {
         }
     }
 
+    /**
+     * The manifest opts into the Android 13 back callback. Without a handler,
+     * the system gesture finishes this activity and dumps the user off the desktop.
+     */
+    private fun registerLinuxBackHandler() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            ) {
+                performAndroidBack()
+            }
+        }
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        // Android Back stays inside Linux: dialogs close, browsers go back,
-        // otherwise the app hides onto the home grid. Do not finish the activity.
-        if (shellOverlay != null) {
-            performAndroidBack()
-            return
-        }
+        // Pre-Android 13. Do not finish the activity.
+        performAndroidBack()
     }
 
     @Suppress("DEPRECATION")
@@ -448,13 +460,10 @@ class DesktopActivity : Activity() {
         val left = maxOf(minInset, cutout.left)
         val top = maxOf(minInset, cutout.top)
         val right = maxOf(minInset, cutout.right)
-        // Native nav bar sits under the X11 surface so Linux apps don't draw through it.
-        val navStrip = if (lastDisplayMode == X11InputController.DISPLAY_MODE_VNC) {
-            0
-        } else {
-            shellOverlay?.stripHeightPx ?: (56 * density).toInt()
-        }
-        val bottom = maxOf(minInset, cutout.bottom, navStrip)
+        // Always keep the X11 view above the nav bar, including VNC, so the bar
+        // does not cover the pixels the user is trying to tap.
+        val navStrip = shellOverlay?.stripHeightPx ?: (56 * density).toInt()
+        val bottom = maxOf(cutout.bottom + navStrip, navStrip)
 
         val lp = desktopSurface.layoutParams as FrameLayout.LayoutParams
         lp.setMargins(left, top, right, bottom)
@@ -655,7 +664,10 @@ class DesktopActivity : Activity() {
                 override fun onBack() = performAndroidBack()
                 override fun onHome() = performAndroidHome()
                 override fun onRecents() = showAndroidRecents()
-                override fun onKeyboard() = showKeyboard()
+                override fun onKeyboard() {
+                    shellOverlay?.dismissRecents()
+                    showKeyboard()
+                }
                 override fun onHomeLongPress(anchor: View) = showShellMenu(anchor)
             },
         ).also { it.attach() }
@@ -666,8 +678,14 @@ class DesktopActivity : Activity() {
         export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
     """.trimIndent()
 
+    private var linuxShellGeneration = 0
+
     private fun runLinux(script: String, onResult: ((String) -> Unit)? = null) {
+        if (isFinishing) return
         if (!isSessionRunning()) {
+            if (onResult == null) {
+                Toast.makeText(this, "Linux desktop is still starting", Toast.LENGTH_SHORT).show()
+            }
             onResult?.invoke("")
             return
         }
@@ -680,24 +698,41 @@ class DesktopActivity : Activity() {
                 Log.w(TAG, "runLinux failed", error)
                 "Error: ${error.message}"
             }
-            if (onResult != null) runOnUiThread { onResult(result) }
+            if (onResult != null) {
+                runOnUiThread {
+                    if (!isFinishing) onResult(result)
+                }
+            }
         }, "LinuxShell").start()
     }
 
     /** In-app back: close dialogs, go back in browsers/files, otherwise leave the app on the home grid. */
     private fun performAndroidBack() {
-        shellOverlay?.dismissRecents()
+        if (shellOverlay?.isRecentsOpen() == true) {
+            shellOverlay?.dismissRecents()
+            return
+        }
         runLinux(XfceMobileProfile.androidBackScript())
     }
 
     /** Show the Linux home grid without leaving the session. */
     private fun performAndroidHome() {
         shellOverlay?.dismissRecents()
-        runLinux("wmctrl -k on >/dev/null 2>&1 || true")
+        runLinux(XfceMobileProfile.androidHomeScript())
     }
 
     private fun showAndroidRecents() {
+        if (!isSessionRunning()) {
+            Toast.makeText(this, "Linux desktop is still starting", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val generation = ++linuxShellGeneration
         runLinux("wmctrl -lx 2>/dev/null") { output ->
+            if (generation != linuxShellGeneration) return@runLinux
+            if (output.startsWith("Error:")) {
+                Toast.makeText(this, "Could not list open apps", Toast.LENGTH_SHORT).show()
+                return@runLinux
+            }
             val windows = AndroidShellOverlay.parseWindows(output)
             shellOverlay?.showRecents(
                 windows,
@@ -709,39 +744,68 @@ class DesktopActivity : Activity() {
 
     private fun focusLinuxWindow(id: String) {
         if (!id.matches(Regex("0x[0-9a-fA-F]+"))) return
-        runLinux("wmctrl -k off >/dev/null 2>&1 || true\nwmctrl -ia $id >/dev/null 2>&1 || true")
+        shellOverlay?.dismissRecents()
+        // Activate only this window. `wmctrl -k off` would unhide every app.
+        runLinux(
+            """
+            stay="${'$'}HOME/.cache/droiddesk-stay-hidden"
+            canon=${'$'}(printf '0x%x' "$id" 2>/dev/null || echo "$id")
+            if [ -f "${'$'}stay" ]; then
+              grep -vxF "${'$'}canon" "${'$'}stay" > "${'$'}stay.tmp" || true
+              mv "${'$'}stay.tmp" "${'$'}stay"
+            fi
+            wmctrl -ir $id -b remove,hidden >/dev/null 2>&1 || true
+            wmctrl -ia $id >/dev/null 2>&1 || true
+            wmctrl -ir $id -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true
+            """.trimIndent(),
+        )
     }
 
     private fun closeLinuxWindow(id: String) {
         if (!id.matches(Regex("0x[0-9a-fA-F]+"))) return
-        runLinux("wmctrl -ic $id >/dev/null 2>&1 || true") {
+        runLinux(
+            """
+            stay="${'$'}HOME/.cache/droiddesk-stay-hidden"
+            canon=${'$'}(printf '0x%x' "$id" 2>/dev/null || echo "$id")
+            if [ -f "${'$'}stay" ]; then
+              grep -vxF "${'$'}canon" "${'$'}stay" > "${'$'}stay.tmp" || true
+              mv "${'$'}stay.tmp" "${'$'}stay"
+            fi
+            wmctrl -ic $id >/dev/null 2>&1 || true
+            """.trimIndent(),
+        ) {
             showAndroidRecents()
         }
     }
 
     private fun showShellMenu(anchor: View) {
-        PopupMenu(this, anchor).apply {
-            menu.add(0, 1, 0, "Dashboard")
-            menu.add(0, 2, 1, "Android home")
-            menu.add(0, 3, 2, "Input: ${inputController?.modeLabel() ?: "Touchscreen"}")
-            menu.add(0, 4, 3, "Default home app")
-            setOnMenuItemClickListener { item ->
-                when (item.itemId) {
-                    1 -> openFlutterDashboard()
-                    2 -> openAndroidHome()
-                    3 -> {
-                        inputController?.nextMode()
-                        Toast.makeText(
-                            this@DesktopActivity,
-                            "Input: ${inputController?.modeLabel() ?: "Touchscreen"}",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+        try {
+            PopupMenu(this, anchor).apply {
+                menu.add(0, 1, 0, "Dashboard")
+                menu.add(0, 2, 1, "Android home")
+                menu.add(0, 3, 2, "Input: ${inputController?.modeLabel() ?: "Touchscreen"}")
+                menu.add(0, 4, 3, "Default home app")
+                setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        1 -> openFlutterDashboard()
+                        2 -> openAndroidHome()
+                        3 -> {
+                            inputController?.togglePhoneInput()
+                            Toast.makeText(
+                                this@DesktopActivity,
+                                "Input: ${inputController?.modeLabel() ?: "Touchscreen"}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                        4 -> openHomeSettings()
                     }
-                    4 -> openHomeSettings()
+                    true
                 }
-                true
+                show()
             }
-            show()
+        } catch (error: Throwable) {
+            Log.e(TAG, "Shell menu failed", error)
+            Toast.makeText(this, "Could not open the menu", Toast.LENGTH_SHORT).show()
         }
     }
 

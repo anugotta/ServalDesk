@@ -12,6 +12,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.content.Context
 
 /**
  * Native Android chrome over the Linux desktop: a bottom navigation bar
@@ -37,8 +38,10 @@ class AndroidShellOverlay(
     private val barHeight = (56 * density).toInt()
     private var recentsScrim: View? = null
     private var recentsCard: View? = null
+    private var navColumn: View? = null
 
     val stripHeightPx: Int get() = barHeight
+    fun isRecentsOpen(): Boolean = recentsCard != null
 
     fun attach() {
         val bar = LinearLayout(activity).apply {
@@ -66,6 +69,7 @@ class AndroidShellOverlay(
         bar.addView(navButton("▢", "Recents") { callbacks.onRecents() })
         bar.addView(navButton("⌨", "Keyboard") { callbacks.onKeyboard() })
 
+        navColumn = column
         host.addView(
             column,
             FrameLayout.LayoutParams(
@@ -118,8 +122,9 @@ class AndroidShellOverlay(
                 list.addView(recentRow(window, onOpen, onClose))
             }
         }
+        val scroll = MaxHeightScrollView(activity).apply { addView(list) }
         card.addView(
-            ScrollView(activity).apply { addView(list) },
+            scroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -128,16 +133,22 @@ class AndroidShellOverlay(
 
         recentsScrim = scrim
         recentsCard = card
-        host.addView(scrim, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-        ))
-        host.addView(card, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM,
-        ).apply { bottomMargin = barHeight })
-        card.bringToFront()
+        host.addView(
+            scrim,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ).apply { bottomMargin = barHeight },
+        )
+        host.addView(
+            card,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM,
+            ).apply { bottomMargin = barHeight },
+        )
+        navColumn?.bringToFront()
     }
 
     fun dismissRecents() {
@@ -215,6 +226,16 @@ class AndroidShellOverlay(
         setColor(Color.parseColor("#2A3348"))
     }
 
+    private class MaxHeightScrollView(context: Context) : ScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val max = (resources.displayMetrics.heightPixels * 0.5f).toInt()
+            super.onMeasure(
+                widthMeasureSpec,
+                View.MeasureSpec.makeMeasureSpec(max, View.MeasureSpec.AT_MOST),
+            )
+        }
+    }
+
     companion object {
         fun parseWindows(output: String): List<LinuxWindow> {
             return output.lineSequence().mapNotNull { raw ->
@@ -227,7 +248,8 @@ class AndroidShellOverlay(
                 val wmClass = parts[3]
                 if (wmClass.contains("xfce4-panel", ignoreCase = true) ||
                     wmClass.contains("xfdesktop", ignoreCase = true) ||
-                    wmClass.contains("wrapper-2.0", ignoreCase = true)
+                    wmClass.contains("wrapper-2.0", ignoreCase = true) ||
+                    wmClass.contains("xfce4-notifyd", ignoreCase = true)
                 ) {
                     return@mapNotNull null
                 }

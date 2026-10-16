@@ -25,7 +25,7 @@ import java.io.File
  */
 object XfceMobileProfile {
     private const val TAG = "XfceMobileProfile"
-    private const val PROFILE_MARKER = ".droiddesk-xfce-mobile-v29"
+    private const val PROFILE_MARKER = ".droiddesk-xfce-mobile-v30"
     private const val WALLPAPER_ASSET = "droiddesk/ubuntu-touch-wallpaper.jpg"
     private const val WALLPAPER_DIR_ASSET = "droiddesk/wallpapers"
     private const val SERVAL_WALLPAPER = "serval-dusk.jpg"
@@ -128,7 +128,7 @@ object XfceMobileProfile {
                     file.name != PROFILE_MARKER
             }?.forEach { it.delete() }
             marker.writeText("1\n")
-            Log.i(TAG, "Installed XFCE mobile profile v29 (Android shell skin) in ${homeDir.absolutePath}")
+            Log.i(TAG, "Installed XFCE mobile profile v30 (Android shell skin) in ${homeDir.absolutePath}")
             true
         } catch (error: Exception) {
             Log.e(TAG, "Failed to install XFCE mobile profile — leaving previous config intact", error)
@@ -459,16 +459,27 @@ object XfceMobileProfile {
           return 1
         }
 
+        STAY="${'$'}HOME/.cache/droiddesk-stay-hidden"
+        # wmctrl prints 0x0123 and xdotool's hex is 0x123. Compare one form.
+        canon_id() {
+          printf '0x%x' "${'$'}1" 2>/dev/null || printf '%s' "${'$'}1"
+        }
+        held_back() {
+          c=${'$'}(canon_id "${'$'}1")
+          [ -f "${'$'}STAY" ] && grep -qxF "${'$'}c" "${'$'}STAY"
+        }
         maximize_id() {
           id="${'$'}1"
           [ -n "${'$'}id" ] || return 0
+          # Home/Back record the id before hiding it. Maximizing would unhide it.
+          held_back "${'$'}id" && return 0
           state=${'$'}(xprop -id "${'$'}id" _NET_WM_STATE 2>/dev/null)
-          # Home / Recents hide apps. Do not pull them back on screen.
           case "${'$'}state" in
             *_NET_WM_STATE_HIDDEN*) return 0 ;;
             *_NET_WM_STATE_MAXIMIZED_HORZ*|*_NET_WM_STATE_MAXIMIZED_VERT*|*_NET_WM_STATE_FULLSCREEN*)
               return 0 ;;
           esac
+          held_back "${'$'}id" && return 0
           wmctrl -i -r "${'$'}id" -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true
         }
 
@@ -480,13 +491,19 @@ object XfceMobileProfile {
               continue
               ;;
           esac
-          showing=${'$'}(xprop -root _NET_SHOWING_DESKTOP 2>/dev/null || true)
-          case "${'$'}showing" in
-            *"= 1"*) sleep 0.4; continue ;;
-          esac
           if ! command -v wmctrl >/dev/null 2>&1; then
             sleep 2
             continue
+          fi
+          # Drop stay-hidden ids whose windows are gone (X can reuse ids).
+          if [ -f "${'$'}STAY" ]; then
+            live=${'$'}(wmctrl -lx 2>/dev/null | awk '{print ${'$'}1}' | while read -r raw; do canon_id "${'$'}raw"; echo; done)
+            : > "${'$'}STAY.new"
+            while read -r kept; do
+              [ -n "${'$'}kept" ] || continue
+              printf '%s\n' "${'$'}live" | grep -qxF "${'$'}kept" && echo "${'$'}kept" >> "${'$'}STAY.new"
+            done < "${'$'}STAY"
+            mv "${'$'}STAY.new" "${'$'}STAY"
           fi
           wmctrl -lx 2>/dev/null | while read -r id _ class _; do
             [ -n "${'$'}id" ] || continue
@@ -545,38 +562,89 @@ object XfceMobileProfile {
           exit 0
         fi
         case "${'$'}cls" in
-          *Firefox*|*Chromium*|*Navigator*|*google-chrome*|*Thunar*|*thunar*)
+          *Xfdesktop*|*xfdesktop*|*xfce4-panel*|*Xfce4-panel*)
+            exit 0
+            ;;
+          *Firefox*|*firefox*|*Chromium*|*chromium*|*Navigator*|*google-chrome*|*Brave*|*Thunar*|*thunar*)
             xdotool key --window "${'$'}id" --clearmodifiers alt+Left >/dev/null 2>&1 || true
             exit 0
             ;;
         esac
+        mkdir -p "${'$'}HOME/.cache"
+        echo "${'$'}hex" >> "${'$'}HOME/.cache/droiddesk-stay-hidden"
         wmctrl -ir "${'$'}hex" -b add,hidden >/dev/null 2>&1 || true
     """.trimIndent() + "\n"
 
-    /** Open the Linux application menu from the home-screen Apps icon. */
+    /**
+     * Hide open apps so the wallpaper and home icons show.
+     * Does not use show-desktop mode — that also swallows the next app launch.
+     */
+    fun androidHomeScript(): String = """
+        export DISPLAY="${'$'}{DISPLAY:-:0}"
+        export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
+        command -v wmctrl >/dev/null 2>&1 || exit 0
+        wmctrl -k off >/dev/null 2>&1 || true
+        mkdir -p "${'$'}HOME/.cache"
+        wmctrl -lx 2>/dev/null | while read -r id _ class _; do
+          [ -n "${'$'}id" ] || continue
+          case "${'$'}class" in
+            *xfce4-panel*|*Xfce4-panel*|*xfdesktop*|*Xfdesktop*|*wrapper-2.0*|*Wrapper*)
+              continue
+              ;;
+          esac
+          printf '0x%x\n' "${'$'}id" >> "${'$'}HOME/.cache/droiddesk-stay-hidden"
+          wmctrl -ir "${'$'}id" -b add,hidden >/dev/null 2>&1 || true
+        done
+    """.trimIndent() + "\n"
+
+    /** Open a real on-screen app list. Panel popups anchor off-screen while the dock is hidden. */
     fun appDrawerScript(): String = """
         export DISPLAY="${'$'}{DISPLAY:-:0}"
         export PATH="${'$'}HOME/.local/bin:${'$'}PREFIX/bin:/usr/bin:/bin:${'$'}PATH"
-        if command -v xfce4-popup-applicationsmenu >/dev/null 2>&1; then
-          exec xfce4-popup-applicationsmenu
-        fi
         if command -v xfce4-appfinder >/dev/null 2>&1; then
-          exec xfce4-appfinder --collapsed
+          exec xfce4-appfinder
         fi
         if command -v xfce4-popup-whiskermenu >/dev/null 2>&1; then
           exec xfce4-popup-whiskermenu
         fi
+        # Last resort: unhide the dock so its menu is on screen, then restore the previous hide mode.
+        if command -v xfce4-popup-applicationsmenu >/dev/null 2>&1; then
+          prev=${'$'}(xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior 2>/dev/null || echo 2)
+          case "${'$'}prev" in (*[!0-9]*) prev=2 ;; esac
+          xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s 0 >/dev/null 2>&1 || true
+          xfce4-popup-applicationsmenu || true
+          (sleep 6
+           xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s "${'$'}prev" >/dev/null 2>&1 || true) &
+          exit 0
+        fi
         exit 1
     """.trimIndent() + "\n"
 
+    private fun linuxDesktopDir(homeDir: File): File {
+        val fallback = File(homeDir, "Desktop").apply { mkdirs() }
+        val dirs = File(homeDir, ".config/user-dirs.dirs")
+        if (!dirs.isFile) {
+            dirs.parentFile?.mkdirs()
+            dirs.writeText("XDG_DESKTOP_DIR=\"\$HOME/Desktop\"\n")
+            return fallback
+        }
+        val raw = dirs.readLines()
+            .firstOrNull { it.trimStart().startsWith("XDG_DESKTOP_DIR=") }
+            ?.substringAfter("=", "")
+            ?.trim()
+            ?.trim('"')
+            .orEmpty()
+        if (raw.isEmpty()) return fallback
+        val expanded = raw
+            .replace("\$HOME", homeDir.absolutePath)
+            .replace("\${HOME}", homeDir.absolutePath)
+        if (expanded.contains("\$")) return fallback
+        return File(if (expanded.startsWith("/")) expanded else File(homeDir, expanded).path).apply { mkdirs() }
+    }
+
     /** Large tappable shortcuts on the wallpaper — the phone home screen. */
     private fun installHomeShortcuts(homeDir: File, shell: String) {
-        val desktop = File(homeDir, "Desktop").apply { mkdirs() }
-        val userDirs = File(homeDir, ".config/user-dirs.dirs")
-        if (!userDirs.exists()) {
-            userDirs.parentFile?.mkdirs()
-            userDirs.writeText("XDG_DESKTOP_DIR=\"\$HOME/Desktop\"\n")
-        }
+        val desktop = linuxDesktopDir(homeDir)
         val drawer = "\"$shell\" \"${File(homeDir, ".local/bin/droiddesk-app-drawer").absolutePath}\""
         writeLauncher(
             File(desktop, "serval-terminal.desktop"),
@@ -678,6 +746,12 @@ object XfceMobileProfile {
         fit_one() {
           id="${'$'}1"
           [ -n "${'$'}id" ] || return 0
+          if [ -f "${'$'}HOME/.cache/droiddesk-stay-hidden" ]; then
+            canon=${'$'}(printf '0x%x' "${'$'}id" 2>/dev/null || echo "${'$'}id")
+            if grep -qxF "${'$'}canon" "${'$'}HOME/.cache/droiddesk-stay-hidden"; then
+              return 0
+            fi
+          fi
           state=${'$'}(xprop -id "${'$'}id" _NET_WM_STATE 2>/dev/null || true)
           case "${'$'}state" in
             *_NET_WM_STATE_HIDDEN*) return 0 ;;
@@ -688,10 +762,6 @@ object XfceMobileProfile {
         }
 
         if command -v wmctrl >/dev/null 2>&1; then
-          showing=${'$'}(xprop -root _NET_SHOWING_DESKTOP 2>/dev/null || true)
-          case "${'$'}showing" in
-            *"= 1"*) exit 0 ;;
-          esac
           wmctrl -lx 2>/dev/null | while read -r id _ class _; do
             [ -n "${'$'}id" ] || continue
             case "${'$'}class" in
@@ -809,7 +879,6 @@ object XfceMobileProfile {
                 kill "${'$'}(cat "${'$'}HOME/.cache/droiddesk-app-mode.pid" 2>/dev/null)" >/dev/null 2>&1 || true
                 rm -f "${'$'}HOME/.cache/droiddesk-app-mode.pid"
               fi
-              pkill -f 'droiddesk-app-mode' >/dev/null 2>&1 || true
             else
               # Phone: larger touch targets + higher DPI + Android-like app windows.
               xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 132 2>/dev/null || \
@@ -818,12 +887,16 @@ object XfceMobileProfile {
                 xfconf-query -c xsettings -p /Gtk/CursorThemeSize -s 36 2>/dev/null || true
               xfconf-query -c xsettings -p /Gtk/FontName -n -t string -s "DejaVu Sans 12" 2>/dev/null || \
                 xfconf-query -c xsettings -p /Gtk/FontName -s "DejaVu Sans 12" 2>/dev/null || true
-              xfconf-query -c xfce4-panel -p /panels/panel-1/size -s 28 2>/dev/null || true
+              xfconf-query -c xfce4-panel -p /panels/panel-1/size -s 36 2>/dev/null || true
               xfconf-query -c xfce4-panel -p /panels/panel-1/icon-size -s 16 2>/dev/null || true
               xfconf-query -c xfce4-panel -p /panels/panel-1/length -s 100 2>/dev/null || true
               xfconf-query -c xfce4-panel -p /panels/panel-2/autohide-behavior -s 2 2>/dev/null || true
+              xfconf-query -c xfce4-desktop -p /desktop-icons/single-click -n -t bool -s true 2>/dev/null || \
+                xfconf-query -c xfce4-desktop -p /desktop-icons/single-click -s true 2>/dev/null || true
+              xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -n -t uint -s 72 2>/dev/null || \
+                xfconf-query -c xfce4-desktop -p /desktop-icons/icon-size -s 72 2>/dev/null || true
               xfconf-query -c xfwm4 -p /general/title_font -s "DejaVu Sans Bold 12" 2>/dev/null || true
-              xfconf-query -c xfwm4 -p /general/margin_top -s 32 2>/dev/null || true
+              xfconf-query -c xfwm4 -p /general/margin_top -s 40 2>/dev/null || true
               xfconf-query -c xfwm4 -p /general/margin_bottom -s 8 2>/dev/null || true
               # Hide WM titlebar when maximized — apps read as full-screen Android activities.
               xfconf-query -c xfwm4 -p /general/titleless_maximize -n -t bool -s true 2>/dev/null || \
@@ -1552,7 +1625,7 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
               <property name="length" type="uint" value="100"/>
               <property name="position-locked" type="bool" value="true"/>
               <property name="autohide-behavior" type="uint" value="0"/>
-              <property name="size" type="uint" value="28"/>
+              <property name="size" type="uint" value="36"/>
               <property name="icon-size" type="uint" value="16"/>
               <property name="background-style" type="uint" value="1"/>
               <property name="background-rgba" type="array">
@@ -1600,9 +1673,11 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
             </property>
             <property name="plugin-3" type="string" value="clock">
               <property name="mode" type="uint" value="2"/>
-              <property name="digital-layout" type="uint" value="1"/>
+              <property name="digital-layout" type="uint" value="3"/>
               <property name="digital-time-format" type="string" value="%H:%M"/>
+              <property name="digital-date-format" type="string" value="%a %d %b"/>
               <property name="digital-time-font" type="string" value="DejaVu Sans Bold 11"/>
+              <property name="digital-date-font" type="string" value="DejaVu Sans 9"/>
             </property>
             <property name="plugin-20" type="string" value="applicationsmenu">
               <property name="show-button-title" type="bool" value="false"/>
@@ -1731,7 +1806,7 @@ Pi bridge: run pi-launch_phone.sh on the Pi after USB tethering."
             <property name="inactive_opacity" type="int" value="92"/>
             <property name="move_opacity" type="int" value="88"/>
             <property name="resize_opacity" type="int" value="88"/>
-            <property name="margin_top" type="int" value="32"/>
+            <property name="margin_top" type="int" value="40"/>
             <property name="margin_bottom" type="int" value="8"/>
             <property name="margin_left" type="int" value="0"/>
             <property name="margin_right" type="int" value="0"/>

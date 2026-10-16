@@ -37,6 +37,17 @@ class X11InputController(private val lorieView: LorieView) {
         return next
     }
 
+    /** Phone toggle stays on modes that actually click Linux widgets. */
+    fun togglePhoneInput(): Int {
+        val next = if (mode == TouchInputHandler.InputMode.TRACKPAD) {
+            TouchInputHandler.InputMode.SIMULATED_TOUCH
+        } else {
+            TouchInputHandler.InputMode.TRACKPAD
+        }
+        setMode(next)
+        return next
+    }
+
     fun modeLabel(): String = when (mode) {
         TouchInputHandler.InputMode.SIMULATED_TOUCH -> "Touchscreen"
         TouchInputHandler.InputMode.TOUCH -> "Direct touch"
@@ -88,8 +99,6 @@ class X11InputController(private val lorieView: LorieView) {
                 displayStretch.put(true)
                 scaleTouchpad.put(true)
                 adjustResolution.put(true)
-                // Finger lands on the widget under it (Android-like), not a trackpad cursor.
-                touchMode.put(TouchInputHandler.InputMode.SIMULATED_TOUCH.toString())
             }
         }
 
